@@ -154,12 +154,32 @@ func runClone(cmd *cobra.Command, args []string) error {
 	return cloneOrg(cfg)
 }
 
+type restClient interface {
+	Get(path string, response interface{}) error
+}
+
+type repoSummary struct {
+	SSHURL   string `json:"ssh_url"`
+	Name     string `json:"name"`
+	Archived bool   `json:"archived"`
+	Fork     bool   `json:"fork"`
+}
+
+type cloneJob struct {
+	url  string
+	name string
+}
+
 // validateTarget checks that the given name is a valid organization or user
 func validateTarget(name string, userMode bool) error {
 	client, err := api.DefaultRESTClient()
 	if err != nil {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
+	return validateTargetWithClient(client, name, userMode)
+}
+
+func validateTargetWithClient(client restClient, name string, userMode bool) error {
 
 	// Check if it's a user
 	var user struct {
@@ -243,49 +263,17 @@ func cloneOrg(cfg *config) error {
 	}
 
 	// Clone each repo in parallel
-	type job struct {
-		url  string
-		name string
-	}
-
-	jobs := make([]job, 0, len(repos))
+	jobs := make([]cloneJob, 0, len(repos))
 	for _, url := range repos {
 		name := strings.TrimSuffix(filepath.Base(url), ".git")
-		jobs = append(jobs, job{url: url, name: name})
+		jobs = append(jobs, cloneJob{url: url, name: name})
 	}
 
 	// Process jobs in parallel
 	// Issue #15: Use --parallel flag if specified, otherwise NumCPU
-	maxWorkers := cfg.parallel
-	if maxWorkers <= 0 {
-		maxWorkers = runtime.NumCPU()
-	}
-	if maxWorkers < 1 {
-		maxWorkers = 1
-	}
-
-	sem := make(chan struct{}, maxWorkers)
-	errChan := make(chan error, len(jobs))
-
-	for _, j := range jobs {
-		go func(j job) {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			if err := cloneRepo(j.url, j.name, cfg, logger); err != nil {
-				errChan <- fmt.Errorf("failed to clone %s: %w", j.name, err)
-				return
-			}
-		}(j)
-	}
-
-	// Wait for all goroutines
-	var errs []string
-	for i := 0; i < len(jobs); i++ {
-		if err := <-errChan; err != nil {
-			errs = append(errs, err.Error())
-		}
-	}
+	errs := runParallelClone(jobs, cfg.parallel, func(j cloneJob) error {
+		return cloneRepo(j.url, j.name, cfg, logger)
+	})
 
 	if len(errs) > 0 {
 		logger.Println(fmt.Sprintf("\n%d errors occurred:", len(errs)))
@@ -299,69 +287,92 @@ func cloneOrg(cfg *config) error {
 	return nil
 }
 
-// getRepoSSHURLs fetches all SSH URLs for repos in an organization
-func getRepoSSHURLs(org, serverHost string, cfg *config, limiter *RateLimiter) ([]string, error) {
-	client, err := api.DefaultRESTClient()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create API client: %w", err)
+func runParallelClone(jobs []cloneJob, maxWorkers int, fn func(cloneJob) error) []string {
+	if maxWorkers <= 0 {
+		maxWorkers = runtime.NumCPU()
+	}
+	if maxWorkers < 1 {
+		maxWorkers = 1
 	}
 
+	sem := make(chan struct{}, maxWorkers)
+	errChan := make(chan error, len(jobs))
+
+	for _, j := range jobs {
+		go func(j cloneJob) {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if err := fn(j); err != nil {
+				errChan <- fmt.Errorf("failed to clone %s: %w", j.name, err)
+				return
+			}
+			errChan <- nil
+		}(j)
+	}
+
+	var errs []string
+	for i := 0; i < len(jobs); i++ {
+		if err := <-errChan; err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	return errs
+}
+
+func shouldIncludeRepo(r repoSummary, cfg *config) bool {
+	if cfg.skipArchived && r.Archived {
+		return false
+	}
+	if cfg.skipForks && r.Fork {
+		return false
+	}
+	if len(cfg.includePatterns) > 0 && !matchesAnyPattern(r.Name, cfg.includePatterns) {
+		return false
+	}
+	if len(cfg.excludePatterns) > 0 && matchesAnyPattern(r.Name, cfg.excludePatterns) {
+		return false
+	}
+	return true
+}
+
+func fetchRepoSSHURLs(client restClient, endpointFmt, serverHost string, cfg *config, limiter *RateLimiter, errPrefix string) ([]string, error) {
 	var urls []string
 	page := 1
 	perPage := 100
 
 	for {
 		// Issue #4: Rate limit before each API call
-		limiter.Wait()
-		
-		url := fmt.Sprintf("orgs/%s/repos?per_page=%d&page=%d", org, perPage, page)
-		var repos []struct {
-			SSHURL   string `json:"ssh_url"`
-			Name     string `json:"name"`
-			Archived bool   `json:"archived"`
-			Fork     bool   `json:"fork"`
+		if limiter != nil {
+			limiter.Wait()
 		}
+
+		url := fmt.Sprintf(endpointFmt, perPage, page)
+		var repos []repoSummary
 		if err := client.Get(url, &repos); err != nil {
-			return nil, fmt.Errorf("failed to list repos: %w", err)
+			return nil, fmt.Errorf("%s: %w", errPrefix, err)
 		}
 
 		for _, r := range repos {
-			// Issue #3: Apply filters
-			if cfg.skipArchived && r.Archived {
+			if !shouldIncludeRepo(r, cfg) {
 				continue
-			}
-			if cfg.skipForks && r.Fork {
-				continue
-			}
-			if len(cfg.includePatterns) > 0 {
-				if !matchesAnyPattern(r.Name, cfg.includePatterns) {
-					continue
-				}
-			}
-			if len(cfg.excludePatterns) > 0 {
-				if matchesAnyPattern(r.Name, cfg.excludePatterns) {
-					continue
-				}
 			}
 			if cfg.limit > 0 && len(urls) >= cfg.limit {
 				break
 			}
 
 			u := r.SSHURL
-			// Replace default host with custom SSH host if needed
 			if serverHost != "github.com" {
 				u = strings.Replace(u, "github.com", serverHost, 1)
 			}
 			urls = append(urls, u)
 		}
 
-		// Check if there are more pages
 		if len(repos) < perPage {
 			break
 		}
 		page++
-		
-		// Issue #3: Respect limit
+
 		if cfg.limit > 0 && len(urls) >= cfg.limit {
 			break
 		}
@@ -370,75 +381,24 @@ func getRepoSSHURLs(org, serverHost string, cfg *config, limiter *RateLimiter) (
 	return urls, nil
 }
 
+// getRepoSSHURLs fetches all SSH URLs for repos in an organization
+func getRepoSSHURLs(org, serverHost string, cfg *config, limiter *RateLimiter) ([]string, error) {
+	client, err := api.DefaultRESTClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create API client: %w", err)
+	}
+	endpointFmt := fmt.Sprintf("orgs/%s/repos?per_page=%%d&page=%%d", org)
+	return fetchRepoSSHURLs(client, endpointFmt, serverHost, cfg, limiter, "failed to list repos")
+}
+
 // getUserRepoSSHURLs fetches all SSH URLs for repos belonging to a user
 func getUserRepoSSHURLs(user, serverHost string, cfg *config, limiter *RateLimiter) ([]string, error) {
 	client, err := api.DefaultRESTClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
-
-	var urls []string
-	page := 1
-	perPage := 100
-
-	for {
-		// Issue #4: Rate limit before each API call
-		limiter.Wait()
-		
-		url := fmt.Sprintf("users/%s/repos?per_page=%d&page=%d&sort=updated&direction=desc", user, perPage, page)
-		var repos []struct {
-			SSHURL   string `json:"ssh_url"`
-			Name     string `json:"name"`
-			Archived bool   `json:"archived"`
-			Fork     bool   `json:"fork"`
-		}
-		if err := client.Get(url, &repos); err != nil {
-			return nil, fmt.Errorf("failed to list user repos: %w", err)
-		}
-
-		for _, r := range repos {
-			// Issue #3: Apply filters
-			if cfg.skipArchived && r.Archived {
-				continue
-			}
-			if cfg.skipForks && r.Fork {
-				continue
-			}
-			if len(cfg.includePatterns) > 0 {
-				if !matchesAnyPattern(r.Name, cfg.includePatterns) {
-					continue
-				}
-			}
-			if len(cfg.excludePatterns) > 0 {
-				if matchesAnyPattern(r.Name, cfg.excludePatterns) {
-					continue
-				}
-			}
-			if cfg.limit > 0 && len(urls) >= cfg.limit {
-				break
-			}
-
-			u := r.SSHURL
-			// Replace default host with custom SSH host if needed
-			if serverHost != "github.com" {
-				u = strings.Replace(u, "github.com", serverHost, 1)
-			}
-			urls = append(urls, u)
-		}
-
-		// Check if there are more pages
-		if len(repos) < perPage {
-			break
-		}
-		page++
-		
-		// Issue #3: Respect limit
-		if cfg.limit > 0 && len(urls) >= cfg.limit {
-			break
-		}
-	}
-
-	return urls, nil
+	endpointFmt := fmt.Sprintf("users/%s/repos?per_page=%%d&page=%%d&sort=updated&direction=desc", user)
+	return fetchRepoSSHURLs(client, endpointFmt, serverHost, cfg, limiter, "failed to list user repos")
 }
 
 // matchesAnyPattern checks if a name matches any of the given glob patterns
